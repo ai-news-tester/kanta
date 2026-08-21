@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+folium
+requests
+xmltodict
+numpy
+rasterio
+pystac-client
