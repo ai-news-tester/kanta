@@ -198,7 +198,7 @@ def _ensure_cache(force: bool = False) -> None:
 
 
 @asynccontextmanager
-def lifespan(_app: FastAPI):
+async def lifespan(_app: FastAPI):
     # Warm the cache in the background so the first visitor isn't blocked by
     # the WorldCover download.
     threading.Thread(target=_safe_warm, daemon=True, name="cache-warm").start()
