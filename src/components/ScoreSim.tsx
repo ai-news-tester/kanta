@@ -104,9 +104,12 @@ export default function ScoreSim() {
 
   const rs = rainScore(rain);
   const ts = tempScore(temp);
-  const bonus = 20 * forest;
+  const forestBonus = 10 * forest;
+  const edgeBonus = Math.min(16, Math.max(0, 16 * forest * (1 - forest) * 4));
   const masked = gateFail || forest < 0.5;
-  const total = masked ? 0 : Math.max(0, Math.min(100, rs + ts + bonus));
+  const total = masked
+    ? 0
+    : Math.max(0, Math.min(100, rs + ts + forestBonus + edgeBonus));
 
   const rating = masked
     ? "CELL MASKED — WATER / BUILT-UP. NO DOT RENDERED."
@@ -185,6 +188,7 @@ export default function ScoreSim() {
                 { ok: forest >= 0.5 && !gateFail, label: "forest_frac ≥ 0.5" },
                 { ok: !gateFail, label: "water_frac ≤ 0.1" },
                 { ok: !gateFail, label: "built_frac ≤ 0.1" },
+                { ok: !gateFail, label: "total_counts ≥ 8 px" },
               ].map((g) => (
                 <span
                   key={g.label}
@@ -199,8 +203,9 @@ export default function ScoreSim() {
               ))}
             </div>
             <p className="mt-3 text-[12px] leading-relaxed text-faint">
-              On the server a deterministic md5 jitter of ±3 points is added per
-              cell — same cell, same jitter, every run.
+              On the server a deterministic jitter of ±3 points is added per
+              cell — <span className="font-code text-[11px] text-dim">(cell_idx · 2654435761) mod 7 − 3</span>{" "}
+              — same cell, same jitter, every run.
             </p>
           </div>
         </div>
@@ -235,9 +240,15 @@ export default function ScoreSim() {
             <Bar label="TEMPERATURE SCORE" value={masked ? 0 : ts} max={40} colour="#f0b13e" />
             <Bar
               label="FOREST DENSITY BONUS"
-              value={masked ? 0 : bonus}
-              max={20}
+              value={masked ? 0 : forestBonus}
+              max={10}
               colour="#8fbf6a"
+            />
+            <Bar
+              label="FOREST-EDGE BONUS"
+              value={masked ? 0 : edgeBonus}
+              max={16}
+              colour="#ffd070"
             />
           </div>
 

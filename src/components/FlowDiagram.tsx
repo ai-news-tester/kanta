@@ -2,11 +2,11 @@ const STEPS = [
   {
     n: "01",
     title: "LAND COVER",
-    chips: ["pystac-client", "rasterio", "numpy"],
+    chips: ["pystac-client", "rasterio", "searchsorted"],
     lines: [
       "STAC search esa-worldcover over the 20 km bbox",
-      "windowed reads resampled to a 25 m mosaic (nearest)",
-      "10×10 blocks → forest / water / built fractions",
+      "whole-tile reads at ~50 m, nearest resampling",
+      "np.searchsorted splat + np.add.at → cell fractions",
     ],
   },
   {
@@ -14,7 +14,7 @@ const STEPS = [
     title: "HABITAT MASK",
     chips: ["boolean mask"],
     lines: [
-      "forest_frac ≥ 0.5",
+      "forest_frac ≥ 0.5 · ≥ 8 source pixels",
       "water_frac ≤ 0.1 · built_frac ≤ 0.1",
       "lakes & towns become structurally empty",
     ],
@@ -32,11 +32,11 @@ const STEPS = [
   {
     n: "04",
     title: "SCORING",
-    chips: ["md5 jitter"],
+    chips: ["knuth hash"],
     lines: [
       "rain 0–40 · plateau 25–45 mm",
       "temp Gaussian μ16 σ3 → 0–40",
-      "+ 20·forest_frac, ±3 deterministic jitter",
+      "+ 10·forest_frac + edge bonus ≤16, ±3 jitter",
     ],
   },
 ];

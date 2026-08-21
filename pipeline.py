@@ -1,32 +1,36 @@
 """
-Karkkila chanterelle (Cantharellus cibarius) prediction pipeline — v2.0
+Karkkila chanterelle (Cantharellus cibarius) prediction pipeline — v2.1
 ========================================================================
 
 Pure raster stack. No geopandas. No shapely. No overpy. No OSM Overpass.
 
 STEP 1  Land cover   ESA WorldCover 10 m via the Microsoft Planetary Computer
-                     STAC API. The data is free and account-less, but Azure
-                     Blob refuses *unsigned* reads (HTTP 409), so each asset
-                     href is signed with a short-lived read-only SAS token
-                     from the anonymous token endpoint. Items are deduplicated
-                     to the newest product version, window-read with rasterio
-                     and mosaicked into a 25 m working grid covering the 20 km
-                     bbox around Karkkila, then aggregated to a 160 x 160 grid
-                     of 250 m cells.
-                     HARD HABITAT MASK: forest_frac >= 0.5 AND water_frac <= 0.1
-                     AND built_frac <= 0.1  ->  dots on lakes and buildings are
-                     structurally impossible.
+                     STAC API. Asset hrefs are signed with an anonymous
+                     read-only SAS token (free, no credentials — but unsigned
+                     blob reads are rejected with HTTP 409).
+                     Each tile is read WHOLE at ~50 m (nearest resampling) and
+                     every pixel is splatted onto the global 250 m grid with
+                     np.searchsorted + np.add.at. NO rasterio window math and
+                     NO mosaic canvas — tile footprints can never leak into
+                     the result.
+                     HARD HABITAT MASK: forest_frac >= 0.5 AND
+                     water_frac <= 0.1 AND built_frac <= 0.1 AND >= 8 source
+                     pixels per cell -> dots on lakes and buildings are
+                     structurally impossible. Degenerate output (a tile with
+                     < 3 classes, or < 1% / > 90% of cells valid) raises, and
+                     the web layer renders its red banner with ZERO points.
 STEP 2  Weather      FMI open WFS daily observations. No `place=` parameter
                      (it breaks on cloud egress IPs); instead an expanding
                      bbox search with retries and a User-Agent header.
-STEP 3  Scoring      rain (0-40) + temperature Gaussian (0-40) + forest
-                     density bonus (0-20) + deterministic hash jitter (+/-3)
-                     so the map looks organic instead of gridded.
+STEP 3  Scoring      rain (0-40) + temperature Gaussian (0-40) +
+                     10 * forest_frac + edge bonus (0-16, peaks where the
+                     forest fraction is ~0.5, i.e. along forest edges) +
+                     deterministic multiplicative-hash jitter (+/-3) so the
+                     map looks organic instead of gridded.
 STEP 4  Output       list of (lat, lon, score) for valid cells only, plus a
                      metadata dict describing the data source.
 """
 
-import hashlib
 import logging
 import math
 import time
@@ -38,7 +42,6 @@ import rasterio
 import xmltodict
 from pystac_client import Client
 from rasterio.enums import Resampling
-from rasterio.windows import from_bounds
 
 logger = logging.getLogger("karkkila.pipeline")
 
@@ -49,7 +52,6 @@ CENTER_LAT, CENTER_LON = 60.527, 24.210
 WEST, SOUTH, EAST, NORTH = 23.845, 60.347, 24.575, 60.707
 
 CELL_M = 250.0        # scoring grid cell edge (metres)
-SUBPIX = 10           # 10 x 10 sub-pixels per cell -> ~25 m working pixels
 
 USER_AGENT = "KarkkilaForagingMap/1.0"
 
@@ -83,43 +85,47 @@ NORMALS_RAIN_14D_MM = 27.0
 NORMALS_TMEAN_C = 14.2
 
 # ---------------------------------------------------------------------------
-# Grid geometry (equirectangular approximation is exact enough at 250 m)
+# Global scoring grid: H rows x W columns of 250 m cells over the bbox.
+# Edge arrays ASCEND west->east and south->north (searchsorted-friendly).
 # ---------------------------------------------------------------------------
 _M_PER_DEG = 111_320.0
 _SPAN_LAT = NORTH - SOUTH
 _SPAN_LON = EAST - WEST
-N_ROWS = int(round(_SPAN_LAT * _M_PER_DEG / CELL_M))          # -> 160
-N_COLS = int(round(
+H = int(round(_SPAN_LAT * _M_PER_DEG / CELL_M))                          # -> 160
+W = int(round(
     _SPAN_LON * _M_PER_DEG * math.cos(math.radians(CENTER_LAT)) / CELL_M
-))                                                            # -> 160
+))                                                                       # -> 160
 
-_lat_edges = np.linspace(NORTH, SOUTH, N_ROWS + 1)
-_lon_edges = np.linspace(WEST, EAST, N_COLS + 1)
-_CELL_LATS = (_lat_edges[:-1] + _lat_edges[1:]) / 2.0
-_CELL_LONS = (_lon_edges[:-1] + _lon_edges[1:]) / 2.0
+lon_edges = np.linspace(WEST, EAST, W + 1)   # ascending
+lat_edges = np.linspace(SOUTH, NORTH, H + 1)  # ascending
 
 
 class WorldCoverError(RuntimeError):
-    """Raised when the satellite land-cover layer cannot be assembled."""
+    """Raised when the satellite land-cover layer cannot be assembled.
+
+    main.py catches exactly this type to render the red failure banner with
+    zero heat points — so degenerate-output guards raise it too (it *is* a
+    RuntimeError, as the failure contract requires).
+    """
 
 
 # ---------------------------------------------------------------------------
-# Anonymous SAS token. Planetary Computer data is free and needs NO account or
-# API key, but the Azure Blob endpoint answers *unsigned* reads with HTTP 409
-# (PublicAccessNotPermitted). The token endpoint hands out a short-lived,
-# read-only token to anyone who asks — an access grant, not authentication.
+# Planetary Computer access — anonymous read-only SAS token, no credentials
 # ---------------------------------------------------------------------------
-_SAS_TOKEN = None          # cached token string
-_SAS_EXPIRY = 0.0          # token expiry as epoch seconds
+_SAS_TOKEN: dict = {"token": None, "expires_at": 0.0}
 
 
 def _get_sas_token() -> str:
-    """Return a valid read-only SAS token, refreshing it when it nears expiry."""
-    global _SAS_TOKEN, _SAS_EXPIRY
-    if _SAS_TOKEN and time.time() < _SAS_EXPIRY - 300:      # 5 min safety margin
-        return _SAS_TOKEN
+    """Fetch (and cache) an anonymous read-only SAS token for the collection.
 
-    last_exc = None
+    The data is free and needs no account, but Azure Blob rejects unsigned
+    reads with HTTP 409 — this endpoint hands out short-lived tokens to
+    anyone. Refreshed five minutes before `msft:expiry`.
+    """
+    now = time.time()
+    if _SAS_TOKEN["token"] and _SAS_TOKEN["expires_at"] - 300.0 > now:
+        return _SAS_TOKEN["token"]
+    last_exc: Exception | None = None
     for attempt in range(3):
         try:
             resp = requests.get(
@@ -128,72 +134,62 @@ def _get_sas_token() -> str:
                 timeout=30,
             )
             resp.raise_for_status()
-            body = resp.json()
-            expiry = body.get("msft:expiry")
-            _SAS_TOKEN = body["token"]
-            _SAS_EXPIRY = (
-                datetime.fromisoformat(expiry.replace("Z", "+00:00")).timestamp()
-                if expiry
-                else time.time() + 3000
-            )
-            logger.info("SAS token acquired (expires %s)", expiry)
-            return _SAS_TOKEN
+            payload = resp.json()
+            _SAS_TOKEN["token"] = payload["token"]
+            try:
+                _SAS_TOKEN["expires_at"] = datetime.fromisoformat(
+                    str(payload["msft:expiry"]).replace("Z", "+00:00")
+                ).timestamp()
+            except (KeyError, ValueError):
+                _SAS_TOKEN["expires_at"] = now + 60 * 60
+            logger.info("SAS token acquired (anonymous, read-only)")
+            return _SAS_TOKEN["token"]
         except Exception as exc:
             last_exc = exc
             logger.warning("SAS token attempt %d failed: %s", attempt + 1, exc)
-            time.sleep(1.5 * (attempt + 1))
+            time.sleep(2.0 * (attempt + 1))
     raise WorldCoverError(f"Could not obtain a SAS token: {last_exc}")
 
 
 def _sign(href: str) -> str:
-    """Append the anonymous read-only SAS token to a blob href."""
+    """Append the read-only SAS token to a blob href (idempotent)."""
+    if "sig=" in href:
+        return href
     sep = "&" if "?" in href else "?"
     return f"{href}{sep}{_get_sas_token()}"
 
 
-def _version_key(version: str):
-    try:
-        return tuple(int(part) for part in str(version).split("."))
-    except (ValueError, TypeError):
-        return (0,)
-
-
 def _latest_version_only(items):
-    """Keep only the newest WorldCover product version for each tile.
-
-    The collection serves 2020 (v1.0) and 2021 (v2.0) side by side, so a bbox
-    search returns every 3-degree tile twice. Mosaicking both would double the
-    download for no benefit — we only want the latest map.
-    """
-    best = {}
+    """If a tile exists in several product versions, keep only the newest."""
+    best: dict = {}
     for item in items:
-        props = getattr(item, "properties", None) or {}
-        tile = props.get("esa_worldcover:product_tile") or item.id
-        version = props.get("esa_worldcover:product_version", "0")
-        incumbent = best.get(tile)
-        if incumbent is None or _version_key(version) > _version_key(
-            (getattr(incumbent, "properties", None) or {}).get(
-                "esa_worldcover:product_version", "0"
-            )
-        ):
-            best[tile] = item
-    chosen = list(best.values())
-    if len(chosen) < len(items):
+        version = str(item.properties.get("esa_worldcover:product_version", "0"))
+        tile = str(item.properties.get("esa_worldcover:product_tile", item.id))
+        current = best.get(tile)
+        if current is None or version > current[0]:
+            best[tile] = (version, item)
+    kept = [item for _version, item in best.values()]
+    if len(kept) != len(items):
         logger.info(
-            "Deduped WorldCover versions: %d -> %d items", len(items), len(chosen)
+            "Deduped WorldCover versions: %d -> %d items", len(items), len(kept)
         )
-    return chosen
+    return kept
 
 
 # ---------------------------------------------------------------------------
-# STEP 1 — ESA WorldCover land cover
+# STEP 1 — ESA WorldCover land cover (searchsorted splat, no window math)
 # ---------------------------------------------------------------------------
-def fetch_worldcover_grid() -> np.ndarray:
-    """Mosaic WorldCover into a uint8 array of (N_ROWS*SUBPIX, N_COLS*SUBPIX).
+def fetch_worldcover_habitat():
+    """Splat WorldCover pixels into per-cell class counts on the 250 m grid.
 
-    Each STAC item is opened with rasterio, the read window is clamped to the
-    intersection of the item bounds and our bbox, and the block is resampled
-    nearest-neighbour straight into 25 m pixels (out_shape == 10x grid res).
+    For every intersecting tile (newest version preferred, 2021 ids first):
+    read the ENTIRE raster at ~50 m pixels (no rasterio window), compute each
+    pixel centre from the tile bbox, locate the owning 250 m cell with
+    np.searchsorted, and accumulate class counts with np.add.at.
+
+    Returns (forest_frac, water_frac, built_frac, valid_mask), each (H, W).
+    Raises WorldCoverError if the layer cannot be assembled or the output
+    fails a sanity check (degenerate land cover).
     """
     try:
         catalog = Client.open(STAC_URL)
@@ -207,84 +203,112 @@ def fetch_worldcover_grid() -> np.ndarray:
         raise WorldCoverError(f"STAC search failed: {exc}") from exc
     if not items:
         raise WorldCoverError("STAC returned no esa-worldcover items for bbox")
-    # The collection returns each tile twice (2020 v1.0 + 2021 v2.0); keep
-    # only the newest so each 3-degree tile is downloaded once.
-    items = _latest_version_only(items)
 
-    rows_pix, cols_pix = N_ROWS * SUBPIX, N_COLS * SUBPIX
-    mosaic = np.zeros((rows_pix, cols_pix), dtype=np.uint8)   # 0 == nodata
+    # The collection serves each tile twice (2020 v1.0 + 2021 v2.0). Keep the
+    # newest only, and prefer 2021 ids first if both somehow survive.
+    items = _latest_version_only(items)
+    items.sort(key=lambda it: 0 if "2021" in str(it.id) else 1)
+
+    forest_counts = np.zeros((H, W), dtype=float)
+    water_counts = np.zeros((H, W), dtype=float)
+    built_counts = np.zeros((H, W), dtype=float)
+    total_counts = np.zeros((H, W), dtype=float)
 
     for item in items:
-        # Clamp the item footprint to our bbox.
-        w = max(item.bbox[0], WEST)
-        s = max(item.bbox[1], SOUTH)
-        e = min(item.bbox[2], EAST)
-        n = min(item.bbox[3], NORTH)
-        if w >= e or s >= n:
+        minlon, minlat, maxlon, maxlat = item.bbox
+        # Only tiles whose bbox intersects ours.
+        if max(minlon, WEST) >= min(maxlon, EAST) or max(minlat, SOUTH) >= min(
+            maxlat, NORTH
+        ):
             continue
         asset = item.assets.get("map")
         if asset is None:
             continue
+
         try:
+            # Read the WHOLE tile at ~50 m pixels — deliberately no window.
+            item_width_m = (maxlon - minlon) * _M_PER_DEG * math.cos(
+                math.radians(0.5 * (minlat + maxlat))
+            )
+            item_height_m = (maxlat - minlat) * _M_PER_DEG
+            out_rows = min(8000, max(1, int(item_height_m / 50.0)))
+            out_cols = min(8000, max(1, int(item_width_m / 50.0)))
             with rasterio.open(_sign(asset.href)) as src:
-                win = (
-                    from_bounds(w, s, e, n, transform=src.transform)
-                    .round_offsets()
-                    .round_lengths()
-                )
-                if win.width < 1 or win.height < 1:
-                    continue
-                # Where this block lands in the target 25 m grid.
-                c0 = max(0, int(round((w - WEST) / _SPAN_LON * cols_pix)))
-                c1 = min(cols_pix, int(round((e - WEST) / _SPAN_LON * cols_pix)))
-                r0 = max(0, int(round((NORTH - n) / _SPAN_LAT * rows_pix)))
-                r1 = min(rows_pix, int(round((NORTH - s) / _SPAN_LAT * rows_pix)))
-                if c1 <= c0 or r1 <= r0:
-                    continue
-                block = src.read(
+                arr = src.read(
                     1,
-                    window=win,
-                    out_shape=(r1 - r0, c1 - c0),
+                    out_shape=(out_rows, out_cols),
                     resampling=Resampling.nearest,
-                    boundless=False,
                 )
-                mosaic[r0:r1, c0:c1] = block
-            logger.info("WorldCover item %s mosaicked", item.id)
         except Exception as exc:
             logger.warning("WorldCover item %s failed: %s", item.id, exc)
+            continue
 
-    coverage = float((mosaic != 0).mean())
-    if coverage < 0.5:
-        raise WorldCoverError(
-            f"WorldCover mosaic covers only {coverage:.0%} of the bbox"
+        # Sanity: a real tile over southern Finland mixes forest, open land,
+        # water and built-up. A near-uniform tile means the read is broken.
+        unique = np.unique(arr, return_counts=True)
+        print("tile classes:", unique)
+        if len(unique[0]) < 3:
+            raise WorldCoverError("degenerate land cover")
+
+        # Georeference: pixel centres straight from the tile bbox.
+        lon_bounds = np.linspace(minlon, maxlon, arr.shape[1] + 1)
+        lat_bounds = np.linspace(maxlat, minlat, arr.shape[0] + 1)
+        pixel_lon_centers = 0.5 * (lon_bounds[:-1] + lon_bounds[1:])
+        pixel_lat_centers = 0.5 * (lat_bounds[:-1] + lat_bounds[1:])
+
+        # Which 250 m cell owns each pixel? searchsorted on ascending edges.
+        ci = np.searchsorted(lon_edges, pixel_lon_centers) - 1
+        ri = np.searchsorted(lat_edges, pixel_lat_centers) - 1
+        ci_grid, ri_grid = np.meshgrid(ci, ri)
+        flat_ci = ci_grid.ravel()
+        flat_ri = ri_grid.ravel()
+        valid = (flat_ci >= 0) & (flat_ci < W) & (flat_ri >= 0) & (flat_ri < H)
+
+        af = arr.ravel()
+        f = (af == CLS_TREES) | (af == CLS_SHRUBS)
+        wat = (af == CLS_WATER) | (af == CLS_WETLAND)
+        b = (af == CLS_CROP) | (af == CLS_BUILT)
+
+        np.add.at(
+            forest_counts, (flat_ri[valid], flat_ci[valid]), f[valid].astype(float)
         )
-    logger.info(
-        "WorldCover mosaic ready: %dx%d px @ ~25 m, coverage %.1f%%",
-        rows_pix, cols_pix, coverage * 100,
-    )
-    return mosaic
+        np.add.at(
+            water_counts, (flat_ri[valid], flat_ci[valid]), wat[valid].astype(float)
+        )
+        np.add.at(
+            built_counts, (flat_ri[valid], flat_ci[valid]), b[valid].astype(float)
+        )
+        np.add.at(total_counts, (flat_ri[valid], flat_ci[valid]), 1.0)
 
+        logger.info(
+            "WorldCover item %s splatted (%d of %d px inside the bbox)",
+            item.id, int(valid.sum()), valid.size,
+        )
 
-def habitat_fractions(mosaic: np.ndarray):
-    """Aggregate the 25 m mosaic into per-250 m-cell class fractions.
+    # Fractions (0 where no pixel landed), then the hard habitat mask.
+    covered = total_counts > 0
+    safe_total = np.maximum(total_counts, 1.0)
+    forest_frac = np.where(covered, forest_counts / safe_total, 0.0)
+    water_frac = np.where(covered, water_counts / safe_total, 0.0)
+    built_frac = np.where(covered, built_counts / safe_total, 0.0)
 
-    Returns (forest_frac, water_frac, built_frac, valid_mask).
-    """
-    cells = mosaic.reshape(N_ROWS, SUBPIX, N_COLS, SUBPIX)
-    forest_frac = np.isin(cells, (CLS_TREES, CLS_SHRUBS)).mean(axis=(1, 3))
-    water_frac = np.isin(cells, (CLS_WATER, CLS_WETLAND)).mean(axis=(1, 3))
-    built_frac = np.isin(cells, (CLS_CROP, CLS_BUILT)).mean(axis=(1, 3))
-    cover_frac = (cells != 0).mean(axis=(1, 3))
-
-    # HARD HABITAT MASK — a cell is valid only if it is mostly forest,
-    # and essentially free of open water, wetland, cropland and buildings.
-    valid = (
-        (forest_frac >= 0.5)
+    valid_mask = (
+        (total_counts >= 8)
+        & (forest_frac >= 0.5)
         & (water_frac <= 0.1)
         & (built_frac <= 0.1)
-        & (cover_frac >= 0.5)      # distrust cells that are mostly nodata
     )
-    return forest_frac, water_frac, built_frac, valid
+    valid_pct = 100.0 * float(valid_mask.sum()) / (H * W)
+    print(
+        f"habitat valid: {int(valid_mask.sum())} / {H * W} cells "
+        f"({valid_pct:.1f}%)"
+    )
+    # Degenerate output guard: near-empty OR near-total masks both mean the
+    # land cover cannot be trusted — fail loudly instead of plotting garbage.
+    if valid_pct > 90.0 or valid_pct < 1.0:
+        raise WorldCoverError("degenerate land cover")
+
+    return forest_frac, water_frac, built_frac, valid_mask
 
 
 # ---------------------------------------------------------------------------
@@ -479,14 +503,13 @@ def temp_score(temp_c: float) -> float:
     return 40.0 * math.exp(-((temp_c - 16.0) ** 2) / (2.0 * 3.0 ** 2))
 
 
-def _jitter(row: int, col: int) -> float:
-    """Deterministic hash jitter in [-3, +3] points.
+def _jitter(row: int, col: int) -> int:
+    """Deterministic jitter in [-3, +3] points (Knuth multiplicative hash).
 
     Same cell, same jitter, every run — the map looks organic but is fully
     reproducible (and never random coordinates).
     """
-    digest = hashlib.md5(f"karkkila-v2:{row}:{col}".encode("utf-8")).digest()
-    return (digest[0] / 255.0) * 6.0 - 3.0
+    return (int(row * W + col) * 2654435761 % 7) - 3
 
 
 # ---------------------------------------------------------------------------
@@ -501,33 +524,43 @@ def run_pipeline() -> tuple:
         metadata dict {source, station, rain_14d, temp_14d, generated_at,
                        valid_cell_count, ...}
 
-    Raises WorldCoverError if the land-cover layer cannot be built — the web
-    layer must then render ZERO heat points. Never fall back to random dots.
+    Raises WorldCoverError if the land-cover layer cannot be built or fails a
+    sanity check — the web layer must then render ZERO heat points. Never
+    fall back to random dots.
     """
     generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    mosaic = fetch_worldcover_grid()                    # may raise
-    forest_frac, _water, _built, valid = habitat_fractions(mosaic)
+    forest_frac, _water, _built, valid = fetch_worldcover_habitat()  # may raise
     weather = get_weather()
 
     base_rain = rain_score(weather["rain_14d"])
     base_temp = temp_score(weather["temp_14d"])
 
+    # Spatial terms over the whole grid: forest density bonus plus an edge
+    # bonus that peaks where forest_frac ~ 0.5 — i.e. along forest borders,
+    # exactly where chanterelles fruit best.
+    forest_bonus = 10.0 * forest_frac
+    edge_bonus = np.clip(
+        16.0 * forest_frac * (1.0 - forest_frac) * 4.0, 0.0, 16.0
+    )
+    spatial = forest_bonus + edge_bonus
+
     points = []
-    rows, cols = np.nonzero(valid)
-    for r, c in zip(rows.tolist(), cols.tolist()):
+    for r, c in np.argwhere(valid).tolist():
         score = (
             base_rain
             + base_temp
-            + 20.0 * float(forest_frac[r, c])           # forest density bonus
-            + _jitter(int(r), int(c))                   # organic +/-3
+            + float(spatial[r, c])
+            + _jitter(int(r), int(c))
         )
         score = max(0.0, min(100.0, score))
         if score < 0.5:
             continue
+        lat = 0.5 * (lat_edges[r] + lat_edges[r + 1])
+        lon = 0.5 * (lon_edges[c] + lon_edges[c + 1])
         points.append((
-            round(float(_CELL_LATS[r]), 6),
-            round(float(_CELL_LONS[c]), 6),
+            round(float(lat), 6),
+            round(float(lon), 6),
             round(score, 1),
         ))
 
@@ -540,16 +573,29 @@ def run_pipeline() -> tuple:
         "temp_14d": weather["temp_14d"],
         "generated_at": generated_at,
         "valid_cell_count": int(valid.sum()),
-        "grid": f"{N_ROWS}x{N_COLS} @ {int(CELL_M)} m",
+        "grid": f"{H}x{W} @ {int(CELL_M)} m",
         "bbox": [WEST, SOUTH, EAST, NORTH],
         "center": [CENTER_LAT, CENTER_LON],
         "score_components": {
             "rain": round(base_rain, 1),
             "temp": round(base_temp, 1),
-            "forest_bonus_max": 20.0,
-            "jitter": "deterministic md5, +/-3 points",
+            "forest_bonus_max": 10.0,
+            "edge_bonus_max": 16.0,
+            "jitter": "knuth multiplicative hash, +/-3 points",
         },
     }
+
+    scores = [p[2] for p in points]
+    print(
+        f"summary: valid cells={int(valid.sum())} | "
+        f"scored points={len(points)} | "
+        + (
+            f"score min/mean/max="
+            f"{min(scores):.1f}/{sum(scores) / len(scores):.1f}/{max(scores):.1f}"
+            if scores
+            else "no points scored"
+        )
+    )
     logger.info(
         "Pipeline done: %d points over %d valid cells (source=%s)",
         len(points), metadata["valid_cell_count"], metadata["source"],
@@ -559,14 +605,12 @@ def run_pipeline() -> tuple:
 
 def _valid_cells_geojson(valid: np.ndarray):
     """Valid cells as one MultiPolygon feature — plain dicts, no shapely."""
-    dlat = _SPAN_LAT / N_ROWS
-    dlon = _SPAN_LON / N_COLS
     rings = []
     for r, c in np.argwhere(valid).tolist():
-        lon0 = round(WEST + c * dlon, 5)
-        lon1 = round(lon0 + dlon, 5)
-        lat1 = round(NORTH - r * dlat, 5)
-        lat0 = round(lat1 - dlat, 5)
+        lon0 = round(float(lon_edges[c]), 5)
+        lon1 = round(float(lon_edges[c + 1]), 5)
+        lat0 = round(float(lat_edges[r]), 5)
+        lat1 = round(float(lat_edges[r + 1]), 5)
         rings.append([[
             [lon0, lat0], [lon1, lat0], [lon1, lat1], [lon0, lat1], [lon0, lat0],
         ]])

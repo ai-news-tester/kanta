@@ -440,7 +440,7 @@ export default function App() {
             <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-5 py-4 font-code text-[11px] tracking-[0.14em] text-faint">
               <span>WORLDCOVER 2021 · 10 M · CLASSES 10/20/30/40/50/80/90</span>
               <span className="hidden sm:inline">FMI DAILY SIMPLE · rrday · tmean</span>
-              <span className="text-gold/80">MD5 JITTER ±3 PTS · DETERMINISTIC</span>
+              <span className="text-gold/80">KNUTH-HASH JITTER ±3 PTS · DETERMINISTIC</span>
             </div>
           </div>
 

@@ -16,7 +16,7 @@ export const DEPLOY_FILES: DeployFile[] = [
     name: "pipeline.py",
     lang: "python",
     role: "ETL + scoring",
-    note: "STAC search → dedupe to newest version → sign blob hrefs with an anonymous read-only SAS token (the data is free, but unsigned reads 409) → windowed rasterio reads → 25 m mosaic → 250 m fractions → hard habitat mask → FMI weather (expanding bbox) → deterministic scoring.",
+    note: "STAC search → dedupe to newest version → sign blob hrefs with an anonymous read-only SAS token (the data is free, but unsigned reads 409) → whole-tile ~50 m reads splatted into H×W class counts with np.searchsorted (zero rasterio window math, zero mosaic canvas) → hard habitat mask + degenerate-output guards → FMI weather (expanding bbox) → spatial scoring with a forest-edge bonus and hash jitter.",
     code: pipelinePy,
   },
   {
