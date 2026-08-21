@@ -328,7 +328,7 @@ const RENDER_STEPS = [
   ["Push the four files", "pipeline.py, main.py, requirements.txt, Dockerfile — that is the entire repository."],
   ["Render → New → Web Service", "Point it at the repo. No build command, no start command needed."],
   ["Runtime: Docker", "Render detects the Dockerfile. python:3.11-slim + eight pip wheels; the only apt-get step adds libexpat1 + libgomp1 (~400 KB) that rasterio links against — no GDAL, GEOS or PROJ."],
-  ["Done", "Render injects PORT=10000, matching the CMD. A lifespan thread warms the 6-hour cache in the background on boot."],
+  ["Done", "Render injects PORT=10000, matching the CMD. A startup thread builds the map in the background (~60 s) while /health answers probes instantly — visitors see an auto-refreshing spinner page until the map lands."],
 ] as const;
 
 function DeploySection() {
@@ -355,7 +355,7 @@ function DeploySection() {
                 </span>
                 <span className="font-code text-[15px] text-bone">/</span>
                 <span className="ml-auto flex gap-1.5">
-                  {["6 h cache", "?refresh=1"].map((c) => (
+                  {["6 h rebuild loop", "spinner until ready"].map((c) => (
                     <span key={c} className="border border-pine-600 px-1.5 py-0.5 font-code text-[9px] text-dim">
                       {c}
                     </span>
@@ -365,7 +365,25 @@ function DeploySection() {
               <p className="mt-2.5 text-[13px] leading-relaxed text-dim">
                 Folium map — Positron base, green→yellow→orange→red HeatMap of cell
                 scores, and the valid-habitat GeoJson at 0.2 opacity so you can
-                verify the mask hugs real forest and skirts Vaskijärvi.
+                verify the mask hugs real forest and skirts Vaskijärvi. Served from
+                cache; on cold start the browser gets a CSS spinner page with a
+                5-second meta-refresh until the build lands.
+              </p>
+            </div>
+            <div className="border border-pine-700 bg-pine-900/80 p-5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="border border-moss/60 bg-moss/10 px-2 py-0.5 font-code text-[10px] font-bold text-moss">
+                  GET|HEAD
+                </span>
+                <span className="font-code text-[15px] text-bone">/health</span>
+                <span className="ml-auto border border-pine-600 px-1.5 py-0.5 font-code text-[9px] text-dim">
+                  {"{\"status\": \"ok\"}"} · instant
+                </span>
+              </div>
+              <p className="mt-2.5 text-[13px] leading-relaxed text-dim">
+                Render's health-check target. Answers immediately even while the
+                60-second pipeline build runs in the background thread — this is
+                what broke the restart loop.
               </p>
             </div>
             <div className="border border-pine-700 bg-pine-900/80 p-5">
@@ -411,10 +429,11 @@ function DeploySection() {
             </div>
             <div className="border border-pine-700 border-l-2 border-l-gold bg-pine-900/70 p-4">
               <p className="font-code text-[11.5px] leading-relaxed text-dim">
-                <span className="text-gold">OPS NOTE —</span> after a heavy rain
-                front, hit <span className="text-bone">GET /?refresh=1</span> once
-                to force a rebuild instead of waiting out the TTL. Outages of the
-                satellite service are served with the red banner and never cached.
+                <span className="text-gold">OPS NOTE —</span> a background thread
+                rebuilds the map every 6 h; failed builds retry after 5 min, never
+                wedging the cache. After a heavy rain front you can force fresh
+                data by redeploying or waiting for the next cycle — and always
+                point health checks at <span className="text-bone">/health</span>.
               </p>
             </div>
           </div>

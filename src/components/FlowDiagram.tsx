@@ -106,9 +106,11 @@ export default function FlowDiagram() {
             WORLDCOVER&nbsp;DOWN
           </span>
           <p className="text-[12.5px] leading-relaxed text-dim">
-            Red banner: <em>“Satellite land cover service unreachable — retry later.”</em>{" "}
-            Heat layer renders <span className="font-code text-[11px] text-bone">zero</span>{" "}
-            points. Random dots are never fabricated.
+            The exception propagates to the rebuild thread: traceback printed,
+            <em> “Map generation failed, please try again later.”</em> served, retry
+            in 5 min. Heat layer renders{" "}
+            <span className="font-code text-[11px] text-bone">zero</span> points.
+            Random dots are never fabricated.
           </p>
         </div>
       </div>

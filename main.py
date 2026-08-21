@@ -1,77 +1,147 @@
 """
-Karkkila chanterelle predictor — web layer (FastAPI + folium).
+Karkkila chanterelle habitat map — FastAPI service (v2.2)
+==========================================================
 
-GET /            Folium map: CartoDB Positron + HeatMap (green->yellow->
-                 orange->red) + semi-transparent green GeoJson of valid
-                 habitat cells. Served from a 6-hour in-memory cache.
-                 Append ?refresh=1 to force a rebuild.
-GET /api/status  Pipeline metadata JSON (source, station, rain/temp, ...).
+Cold-start-safe architecture for Render.com. Map generation (WorldCover
+download + folium render) takes ~60 s, so it must never sit on the request
+path and must never block Render's health probes — that is what caused the
+restart loop.
 
-Failure contract: if ESA WorldCover is unreachable the map renders a red
-banner and ZERO heat points. Random points are never fabricated.
+Endpoints
+---------
+GET|HEAD /health    Instant {"status": "ok"}. Point Render's health check
+                    here; it never touches the pipeline, so probes succeed
+                    even mid-build.
+GET /               The cached map (global CACHED_MAP_HTML). While the first
+                    build is still running it returns a light loading page
+                    with a CSS spinner and <meta http-equiv="refresh"
+                    content="5">, so the browser polls until the map lands.
+GET /api/status     Metadata for whatever is currently cached.
+
+Lifecycle
+---------
+On startup a daemon thread builds the map, sleeps 6 hours, builds again —
+forever. If a build throws: the traceback is printed, the cache is set to a
+"Map generation failed" page, and the next attempt comes after 5 minutes
+instead of 6 hours.
+
+pipeline.py and the Dockerfile are intentionally untouched.
 """
 
-import html
-import logging
 import threading
 import time
-from contextlib import asynccontextmanager
+import traceback
 from datetime import datetime, timezone
 
 import folium
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 from folium.plugins import HeatMap
 
 import pipeline
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+# ---------------------------------------------------------------------------
+# Cache + tuning
+# ---------------------------------------------------------------------------
+REBUILD_INTERVAL_S = 6 * 60 * 60     # healthy builds repeat every 6 hours
+FAILURE_RETRY_S = 5 * 60             # failed builds retry after 5 minutes
+
+# Written by the single refresh thread, read by request handlers. No lock is
+# needed: in CPython the reference assignment is atomic under the GIL, so a
+# reader sees either the old page or the new one — never a torn string.
+CACHED_MAP_HTML: str | None = None
+CACHED_MAP_META: dict | None = None
+
+# Green -> yellow -> orange -> red suitability gradient.
+HEAT_GRADIENT = {0.0: "#40c057", 0.35: "#ffd43b", 0.65: "#ff922b", 1.0: "#e03131"}
+
+# ---------------------------------------------------------------------------
+# Static pages
+# ---------------------------------------------------------------------------
+LOADING_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="5">
+<title>Karkkila chanterelle map — building</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    background: #0f1a13; color: #e8ead9; text-align: center;
+    font: 14px/1.6 'Segoe UI', Arial, sans-serif;
+  }
+  .spinner {
+    width: 54px; height: 54px; margin: 0 auto 18px;
+    border: 4px solid rgba(240, 177, 62, 0.25);
+    border-top-color: #f0b13e;
+    border-radius: 50%;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  h1 { font-size: 16px; letter-spacing: 0.04em; margin: 0 0 6px; }
+  p  { margin: 0; color: #8b9a8c; font-size: 13px; max-width: 34em; }
+</style>
+</head>
+<body>
+  <div>
+    <div class="spinner" aria-hidden="true"></div>
+    <h1>Building the habitat map&hellip;</h1>
+    <p>Downloading ESA WorldCover tiles and FMI weather. The first build
+       takes about a minute &mdash; this page refreshes itself.</p>
+  </div>
+</body>
+</html>
+"""
+
+ERROR_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>Karkkila chanterelle map — unavailable</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    background: #0f1a13; color: #e8ead9; text-align: center;
+    font: 14px/1.6 'Segoe UI', Arial, sans-serif;
+  }
+  h1 { color: #e2593a; font-size: 16px; letter-spacing: 0.04em; margin: 0 0 6px; }
+  p  { margin: 0; color: #8b9a8c; font-size: 13px; max-width: 34em; }
+</style>
+</head>
+<body>
+  <div>
+    <h1>Map generation failed, please try again later.</h1>
+    <p>The satellite or weather service did not answer. A rebuild is already
+       scheduled &mdash; this page retries on its own.</p>
+  </div>
+</body>
+</html>
+"""
+
+app = FastAPI(
+    title="Karkkila Chanterelle Map",
+    version="2.2",
+    description="Raster-only habitat map: ESA WorldCover + FMI weather.",
 )
-logger = logging.getLogger("karkkila.web")
-
-CACHE_TTL_S = 6 * 3600                                  # 6-hour in-memory cache
-
-HEAT_GRADIENT = {0.0: "#2f9e44", 0.4: "#ffe066", 0.7: "#ff922b", 1.0: "#e03131"}
-
-_cache = {
-    "html": None,
-    "error_html": None,       # served while WorldCover is down, never pinned
-    "meta": None,
-    "built_at": 0.0,
-}
-_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
-# Map construction
+# Map construction (runs ONLY in the background thread)
 # ---------------------------------------------------------------------------
-def build_map():
-    """Run the pipeline and render the folium map. Returns (html, metadata)."""
-    banner_html = ""
-    try:
-        points, habitat, meta = pipeline.run_pipeline()
-    except pipeline.WorldCoverError as exc:
-        logger.error("WorldCover unavailable: %s", exc)
-        points, habitat = [], None
-        meta = {
-            "source": "error",
-            "station": None,
-            "rain_14d": None,
-            "temp_14d": None,
-            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "valid_cell_count": 0,
-            "error": "satellite land cover unreachable",
-        }
-        banner_html = (
-            '<div style="position:fixed;top:0;left:0;right:0;z-index:10001;'
-            "background:#c92a2a;color:#fff;padding:12px 16px;text-align:center;"
-            "font:600 14px/1.4 'Segoe UI',Arial,sans-serif;letter-spacing:.02em;"
-            'box-shadow:0 2px 12px rgba(0,0,0,.35)">'
-            "Satellite land cover service unreachable &mdash; retry later"
-            "</div>"
-        )
+def build_map() -> tuple[str, dict]:
+    """Run the raster pipeline and render the folium map.
+
+    Returns (html, metadata). Exceptions are deliberately allowed to
+    propagate: the refresh thread owns error handling (traceback + failure
+    page + quick retry), so a dead satellite service can never wedge a
+    request handler.
+    """
+    points, habitat, meta = pipeline.run_pipeline()
 
     m = folium.Map(
         location=[pipeline.CENTER_LAT, pipeline.CENTER_LON],
@@ -90,8 +160,8 @@ def build_map():
         name="CartoDB Positron",
     ).add_to(m)
 
-    # Semi-transparent green overlay of every valid 250 m habitat cell, so the
-    # mask can be visually verified to hug real forest and skirt lakes/towns.
+    # Semi-transparent green overlay of every valid 250 m habitat cell, so
+    # the mask can be visually verified to hug real forest and skirt lakes.
     if habitat is not None:
         folium.GeoJson(
             habitat,
@@ -110,8 +180,8 @@ def build_map():
             [[lat, lon, score / 100.0] for lat, lon, score in points],
             name="Chanterelle suitability",
             gradient=HEAT_GRADIENT,
-            radius=16,
-            blur=20,
+            radius=10,
+            blur=12,
             max_zoom=14,
             min_opacity=0.25,
         ).add_to(m)
@@ -123,11 +193,12 @@ def build_map():
     ).add_to(m)
 
     folium.LayerControl(collapsed=True).add_to(m)
-    m.get_root().html.add_child(folium.Element(banner_html + _legend_html(meta)))
+    m.get_root().html.add_child(folium.Element(_legend_html(meta)))
     return m._repr_html_(), meta
 
 
 def _legend_html(meta: dict) -> str:
+    """Bottom-left legend: gradient scale + data-source line."""
     source = str(meta.get("source", "unknown")).upper()
     badge_colour = {
         "LIVE": "#2f9e44", "FALLBACK": "#e8590c", "ERROR": "#c92a2a",
@@ -137,125 +208,124 @@ def _legend_html(meta: dict) -> str:
     temp = meta.get("temp_14d")
     rain_s = f"{rain:.0f} mm" if isinstance(rain, (int, float)) else "n/a"
     temp_s = f"{temp:.1f} &deg;C" if isinstance(temp, (int, float)) else "n/a"
-    station = html.escape(str(meta.get("station") or "&mdash;"))
-    stamp = html.escape(str(meta.get("generated_at") or "&mdash;"))
-    cells = meta.get("valid_cell_count", 0)
+    station = meta.get("station") or "n/a"
+    generated = meta.get("generated_at") or "n/a"
 
     return f"""
-    <div style="position:fixed;bottom:26px;left:12px;z-index:10000;
-      background:rgba(255,255,255,.94);border:1px solid #ced4da;border-radius:6px;
-      padding:10px 12px;max-width:310px;color:#212529;
-      font:12px/1.5 'Segoe UI',Arial,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.18)">
-      <div style="font-weight:700;letter-spacing:.06em;font-size:11px">
-        CHANTERELLE SUITABILITY 0&ndash;100
+    <div style="position:fixed;bottom:24px;left:10px;z-index:10000;
+                background:rgba(255,255,255,0.92);padding:10px 12px;
+                border-radius:6px;box-shadow:0 1px 8px rgba(0,0,0,0.25);
+                font:11px/1.5 'Segoe UI',Arial,sans-serif;color:#212529;
+                max-width:280px">
+      <div style="font-weight:700;margin-bottom:4px">
+        Chanterelle suitability
+        <span style="background:{badge_colour};color:#fff;padding:1px 6px;
+                     border-radius:3px;font-size:10px;margin-left:6px">
+          {source}
+        </span>
       </div>
-      <div style="height:10px;margin:6px 0 2px;border-radius:3px;background:
-        linear-gradient(to right,#2f9e44,#ffe066 40%,#ff922b 70%,#e03131)"></div>
-      <div style="display:flex;justify-content:space-between;font-size:10px;color:#495057">
-        <span>0</span><span>50</span><span>100</span>
+      <div style="height:8px;border-radius:4px;margin:4px 0 2px;
+                  background:linear-gradient(90deg,#40c057,#ffd43b,#ff922b,#e03131)">
       </div>
-      <div style="margin-top:6px;border-top:1px solid #dee2e6;padding-top:6px;font-size:11px">
-        <div><b style="color:{badge_colour}">{source}</b> &middot; {station}</div>
-        <div>Rain 14 d: <b>{rain_s}</b> &middot; T mean 14 d: <b>{temp_s}</b></div>
-        <div>{stamp} &middot; {cells} valid cells</div>
+      <div style="display:flex;justify-content:space-between;color:#868e96;
+                  font-size:10px;margin-bottom:6px">
+        <span>poor</span><span>excellent</span>
       </div>
-    </div>"""
+      <div style="border-top:1px solid #dee2e6;padding-top:6px;color:#495057">
+        Station: {station}<br>
+        Rain 14 d: <b>{rain_s}</b> &middot; Temp 14 d: <b>{temp_s}</b><br>
+        Generated: {generated}
+      </div>
+    </div>
+    """
 
 
 # ---------------------------------------------------------------------------
-# 6-hour in-memory cache
+# Background pipeline: build -> sleep 6 h -> build, forever
 # ---------------------------------------------------------------------------
-def _ensure_cache(force: bool = False) -> None:
-    now = time.time()
-    fresh = (
-        _cache["html"] is not None
-        and now - _cache["built_at"] < CACHE_TTL_S
-    )
-    if not force and fresh:
-        return
-    with _lock:
-        now = time.time()
-        fresh = (
-            _cache["html"] is not None
-            and now - _cache["built_at"] < CACHE_TTL_S
-        )
-        if not force and fresh:
-            return
-        map_html, meta = build_map()
-        if meta.get("source") == "error":
-            # Serve the banner map, but do NOT pin it: the next request retries
-            # the satellite fetch instead of caching the outage for 6 hours.
-            _cache["error_html"] = map_html
-            _cache["meta"] = meta
-        else:
-            _cache["html"] = map_html
-            _cache["meta"] = meta
-            _cache["built_at"] = now
-            logger.info(
-                "Map cache rebuilt (source=%s, %s valid cells)",
-                meta.get("source"), meta.get("valid_cell_count"),
+def _map_refresh_loop() -> None:
+    """Endless rebuild loop. Never raises; never exits."""
+    global CACHED_MAP_HTML, CACHED_MAP_META
+    while True:
+        try:
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            print(f"[map-refresh] building map at {stamp} UTC", flush=True)
+            html, meta = build_map()
+            CACHED_MAP_HTML = html
+            CACHED_MAP_META = meta
+            wait_s = REBUILD_INTERVAL_S
+            print(
+                f"[map-refresh] build ok — {meta.get('valid_cell_count')} "
+                f"valid cells (source={meta.get('source')}); "
+                f"next build in 6 h",
+                flush=True,
             )
+        except Exception:
+            # Requirement 5: catch, print the traceback, serve the failure
+            # page — and retry in 5 minutes rather than waiting 6 hours.
+            traceback.print_exc()
+            CACHED_MAP_HTML = ERROR_HTML
+            CACHED_MAP_META = {
+                "source": "error",
+                "station": None,
+                "rain_14d": None,
+                "temp_14d": None,
+                "generated_at": datetime.now(timezone.utc).isoformat(
+                    timespec="seconds"
+                ),
+                "valid_cell_count": 0,
+                "error": "map generation failed — retry scheduled",
+            }
+            wait_s = FAILURE_RETRY_S
+            print(
+                f"[map-refresh] build failed; serving failure page, "
+                f"retry in {FAILURE_RETRY_S // 60} min",
+                flush=True,
+            )
+        time.sleep(wait_s)
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    # Warm the cache in the background so the first visitor isn't blocked by
-    # the WorldCover download.
-    threading.Thread(target=_safe_warm, daemon=True, name="cache-warm").start()
-    yield
-
-
-app = FastAPI(
-    title="Karkkila Chanterelle Predictor",
-    version="2.0",
-    description="Raster-only chanterelle habitat map: ESA WorldCover + FMI weather.",
-    lifespan=lifespan,
-)
-
-
-def _safe_warm() -> None:
-    try:
-        _ensure_cache()
-    except Exception:
-        logger.exception("Background cache warm failed")
+@app.on_event("startup")
+def _start_map_refresh_thread() -> None:
+    """Kick the pipeline off at boot, off the request path."""
+    threading.Thread(
+        target=_map_refresh_loop, daemon=True, name="map-refresh"
+    ).start()
 
 
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health() -> dict:
+    """Render health-check target. Instant, allocation-free, always 200."""
+    return {"status": "ok"}
+
+
 @app.get("/", response_class=HTMLResponse)
-def index(request: Request):
-    force = request.query_params.get("refresh") == "1"
-    try:
-        _ensure_cache(force=force)
-    except Exception:
-        logger.exception("Map build failed")
-    page = _cache.get("html") or _cache.get("error_html")
-    if page is None:
-        return HTMLResponse(
-            "<h1 style='font-family:sans-serif;padding:2rem'>"
-            "Pipeline initialising &mdash; retry in a moment.</h1>",
-            status_code=503,
-        )
-    return HTMLResponse(page)
+def index() -> HTMLResponse:
+    """Cached map, or the auto-refreshing loading page on first boot."""
+    html = CACHED_MAP_HTML
+    if html is None:
+        return HTMLResponse(LOADING_HTML)
+    return HTMLResponse(html)
 
 
 @app.get("/api/status")
-def status():
-    if _cache["meta"] is None:
-        try:
-            _ensure_cache()
-        except Exception:
-            logger.exception("Status build failed")
-    if _cache["meta"] is None:
-        return JSONResponse(
-            {"source": "error", "error": "pipeline not ready"}, status_code=503
-        )
-    payload = dict(_cache["meta"])
-    payload["cache_age_s"] = (
-        int(time.time() - _cache["built_at"]) if _cache["built_at"] else None
-    )
-    return JSONResponse(payload)
+def status() -> JSONResponse:
+    """Metadata for the currently cached build (or the build-in-progress)."""
+    meta = CACHED_MAP_META
+    if meta is None:
+        meta = {
+            "source": "building",
+            "station": None,
+            "rain_14d": None,
+            "temp_14d": None,
+            "generated_at": None,
+            "valid_cell_count": 0,
+            "state": "first build still running",
+        }
+    return JSONResponse(meta)
 
 
 if __name__ == "__main__":

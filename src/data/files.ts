@@ -23,7 +23,7 @@ export const DEPLOY_FILES: DeployFile[] = [
     name: "main.py",
     lang: "python",
     role: "FastAPI + folium",
-    note: "6-hour in-memory cache, CartoDB Positron, HeatMap (green→yellow→orange→red), habitat GeoJson overlay at 0.2 opacity, bottom-left legend, red failure banner with zero heat points.",
+    note: "Restart-loop proof: instant /health for Render probes, a startup daemon thread that rebuilds every 6 h (5-min retry on failure), and GET / serving the cache or a spinner page with a 5 s meta-refresh. CartoDB Positron, HeatMap (10/12/0.25), habitat overlay at 0.2 opacity, bottom-left legend.",
     code: mainPy,
   },
   {
