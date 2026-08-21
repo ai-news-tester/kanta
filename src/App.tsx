@@ -383,7 +383,10 @@ function DeploySection() {
               <p className="mt-2.5 text-[13px] leading-relaxed text-dim">
                 Render's health-check target. Answers immediately even while the
                 60-second pipeline build runs in the background thread — this is
-                what broke the restart loop.
+                what broke the restart loop. Render's load balancer also probes
+                <span className="font-code text-[11px] text-bone"> HEAD /</span>,
+                so the root route accepts GET and HEAD alike (Starlette 405s
+                HEAD on GET-only routes).
               </p>
             </div>
             <div className="border border-pine-700 bg-pine-900/80 p-5">

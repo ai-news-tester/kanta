@@ -302,7 +302,11 @@ def health() -> dict:
     return {"status": "ok"}
 
 
-@app.get("/", response_class=HTMLResponse)
+# NOTE: Render's load balancer probes "/" with HEAD on every plan, on top of
+# the configured /health check. Starlette does NOT auto-allow HEAD on GET
+# routes (it would answer 405 and the instance gets marked unhealthy), so the
+# root route must explicitly accept both methods.
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 def index() -> HTMLResponse:
     """Cached map, or the auto-refreshing loading page on first boot."""
     html = CACHED_MAP_HTML
