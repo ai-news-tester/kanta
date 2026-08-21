@@ -30,14 +30,14 @@ export const DEPLOY_FILES: DeployFile[] = [
     name: "requirements.txt",
     lang: "bash",
     role: "dependencies",
-    note: "Eight pure-pip packages. rasterio ships self-contained manylinux wheels — no system GIS libraries to install.",
+    note: "Eight pure-pip packages. rasterio's wheel bundles GDAL/PROJ internally — the only system add-on is libexpat1, installed in the Dockerfile.",
     code: requirementsTxt,
   },
   {
     name: "Dockerfile",
     lang: "bash",
     role: "image",
-    note: "python:3.11-slim, zero apt-get steps. Boots uvicorn on 0.0.0.0:10000 — Render's default port.",
+    note: "python:3.11-slim. One apt-get line installs libexpat1 + libgomp1 (~400 KB) — the two shared libs rasterio links against that slim omits. Boots uvicorn on 0.0.0.0:10000, Render's default port.",
     code: dockerfileSrc,
   },
 ];

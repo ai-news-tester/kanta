@@ -192,7 +192,7 @@ function Hero() {
           <Stat target={25600} label="CELLS SCORED" />
           <Stat target={25} label="METRE SUB-PIXELS" suffix=" m" />
           <Stat target={6} label="HOUR MAP CACHE" suffix=" h" />
-          <Stat target={8} label="PIP DEPS · ZERO APT" />
+          <Stat target={8} label="PIP DEPS · NO GIS STACK" />
         </div>
       </Reveal>
       <Reveal delay={150}>
@@ -327,7 +327,7 @@ const SAMPLE_STATUS = `{
 const RENDER_STEPS = [
   ["Push the four files", "pipeline.py, main.py, requirements.txt, Dockerfile — that is the entire repository."],
   ["Render → New → Web Service", "Point it at the repo. No build command, no start command needed."],
-  ["Runtime: Docker", "Render detects the Dockerfile. python:3.11-slim + eight pip wheels; no apt-get GIS libraries."],
+  ["Runtime: Docker", "Render detects the Dockerfile. python:3.11-slim + eight pip wheels; the only apt-get step adds libexpat1 + libgomp1 (~400 KB) that rasterio links against — no GDAL, GEOS or PROJ."],
   ["Done", "Render injects PORT=10000, matching the CMD. A lifespan thread warms the 6-hour cache in the background on boot."],
 ] as const;
 
