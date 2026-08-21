@@ -217,7 +217,7 @@ const LEDGER = [
     name: "overpy · OSM Overpass",
     reason:
       "Cloud egress IPs get HTTP 429 within minutes. Land-cover queries from Render simply never came back.",
-    after: "ESA WorldCover via Planetary Computer STAC — public, unsigned, reliable",
+    after: "ESA WorldCover via Planetary Computer STAC — free + account-less, reads signed with an anonymous read-only SAS token",
   },
   {
     tag: "REMOVED",

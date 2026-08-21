@@ -5,10 +5,14 @@ Karkkila chanterelle (Cantharellus cibarius) prediction pipeline — v2.0
 Pure raster stack. No geopandas. No shapely. No overpy. No OSM Overpass.
 
 STEP 1  Land cover   ESA WorldCover 10 m via the Microsoft Planetary Computer
-                     STAC API (public, unsigned). Items are window-read with
-                     rasterio and mosaicked into a 25 m working grid covering
-                     the 20 km bbox around Karkkila, then aggregated to a
-                     160 x 160 grid of 250 m cells.
+                     STAC API. The data is free and account-less, but Azure
+                     Blob refuses *unsigned* reads (HTTP 409), so each asset
+                     href is signed with a short-lived read-only SAS token
+                     from the anonymous token endpoint. Items are deduplicated
+                     to the newest product version, window-read with rasterio
+                     and mosaicked into a 25 m working grid covering the 20 km
+                     bbox around Karkkila, then aggregated to a 160 x 160 grid
+                     of 250 m cells.
                      HARD HABITAT MASK: forest_frac >= 0.5 AND water_frac <= 0.1
                      AND built_frac <= 0.1  ->  dots on lakes and buildings are
                      structurally impossible.
@@ -50,7 +54,13 @@ SUBPIX = 10           # 10 x 10 sub-pixels per cell -> ~25 m working pixels
 USER_AGENT = "KarkkilaForagingMap/1.0"
 
 STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
-WORLDCOVER_COLLECTION = "esa-worldcover"      # public — no signing required
+WORLDCOVER_COLLECTION = "esa-worldcover"
+# Free + account-less, but blob reads need a read-only SAS token (see
+# _get_sas_token below). This endpoint hands one out to anyone, anonymously.
+SAS_TOKEN_URL = (
+    f"https://planetarycomputer.microsoft.com/api/sas/v1/token/"
+    f"{WORLDCOVER_COLLECTION}"
+)
 
 FMI_WFS = "http://opendata.fmi.fi/wfs"
 FMI_QUERY = "fmi::observations::weather::daily::simple"
@@ -94,6 +104,88 @@ class WorldCoverError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
+# Anonymous SAS token. Planetary Computer data is free and needs NO account or
+# API key, but the Azure Blob endpoint answers *unsigned* reads with HTTP 409
+# (PublicAccessNotPermitted). The token endpoint hands out a short-lived,
+# read-only token to anyone who asks — an access grant, not authentication.
+# ---------------------------------------------------------------------------
+_SAS_TOKEN = None          # cached token string
+_SAS_EXPIRY = 0.0          # token expiry as epoch seconds
+
+
+def _get_sas_token() -> str:
+    """Return a valid read-only SAS token, refreshing it when it nears expiry."""
+    global _SAS_TOKEN, _SAS_EXPIRY
+    if _SAS_TOKEN and time.time() < _SAS_EXPIRY - 300:      # 5 min safety margin
+        return _SAS_TOKEN
+
+    last_exc = None
+    for attempt in range(3):
+        try:
+            resp = requests.get(
+                SAS_TOKEN_URL,
+                headers={"User-Agent": USER_AGENT},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            expiry = body.get("msft:expiry")
+            _SAS_TOKEN = body["token"]
+            _SAS_EXPIRY = (
+                datetime.fromisoformat(expiry.replace("Z", "+00:00")).timestamp()
+                if expiry
+                else time.time() + 3000
+            )
+            logger.info("SAS token acquired (expires %s)", expiry)
+            return _SAS_TOKEN
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("SAS token attempt %d failed: %s", attempt + 1, exc)
+            time.sleep(1.5 * (attempt + 1))
+    raise WorldCoverError(f"Could not obtain a SAS token: {last_exc}")
+
+
+def _sign(href: str) -> str:
+    """Append the anonymous read-only SAS token to a blob href."""
+    sep = "&" if "?" in href else "?"
+    return f"{href}{sep}{_get_sas_token()}"
+
+
+def _version_key(version: str):
+    try:
+        return tuple(int(part) for part in str(version).split("."))
+    except (ValueError, TypeError):
+        return (0,)
+
+
+def _latest_version_only(items):
+    """Keep only the newest WorldCover product version for each tile.
+
+    The collection serves 2020 (v1.0) and 2021 (v2.0) side by side, so a bbox
+    search returns every 3-degree tile twice. Mosaicking both would double the
+    download for no benefit — we only want the latest map.
+    """
+    best = {}
+    for item in items:
+        props = getattr(item, "properties", None) or {}
+        tile = props.get("esa_worldcover:product_tile") or item.id
+        version = props.get("esa_worldcover:product_version", "0")
+        incumbent = best.get(tile)
+        if incumbent is None or _version_key(version) > _version_key(
+            (getattr(incumbent, "properties", None) or {}).get(
+                "esa_worldcover:product_version", "0"
+            )
+        ):
+            best[tile] = item
+    chosen = list(best.values())
+    if len(chosen) < len(items):
+        logger.info(
+            "Deduped WorldCover versions: %d -> %d items", len(items), len(chosen)
+        )
+    return chosen
+
+
+# ---------------------------------------------------------------------------
 # STEP 1 — ESA WorldCover land cover
 # ---------------------------------------------------------------------------
 def fetch_worldcover_grid() -> np.ndarray:
@@ -115,6 +207,9 @@ def fetch_worldcover_grid() -> np.ndarray:
         raise WorldCoverError(f"STAC search failed: {exc}") from exc
     if not items:
         raise WorldCoverError("STAC returned no esa-worldcover items for bbox")
+    # The collection returns each tile twice (2020 v1.0 + 2021 v2.0); keep
+    # only the newest so each 3-degree tile is downloaded once.
+    items = _latest_version_only(items)
 
     rows_pix, cols_pix = N_ROWS * SUBPIX, N_COLS * SUBPIX
     mosaic = np.zeros((rows_pix, cols_pix), dtype=np.uint8)   # 0 == nodata
@@ -131,7 +226,7 @@ def fetch_worldcover_grid() -> np.ndarray:
         if asset is None:
             continue
         try:
-            with rasterio.open(asset.href) as src:
+            with rasterio.open(_sign(asset.href)) as src:
                 win = (
                     from_bounds(w, s, e, n, transform=src.transform)
                     .round_offsets()
